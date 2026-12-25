@@ -1,5 +1,7 @@
 from collections.abc import Mapping
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
+from threading import Event
 from typing import Final
 
 import pytest
@@ -9,7 +11,15 @@ import litellm
 from litellm.cost.dispatch import cost_per_token
 from litellm.cost.shared.token_cost import generic_cost_per_token
 from litellm.litellm_core_utils.get_model_cost_map import model_cost_inputs
-from litellm.litellm_core_utils.model_cost_table import changed_in_place, publish, write
+from litellm.litellm_core_utils.model_cost_table import (
+    AnsweredLate,
+    FailedLookup,
+    LookupUnanswered,
+    VersionCached,
+    changed_in_place,
+    publish,
+    write,
+)
 from litellm.types.utils import CompletionTokensDetailsWrapper, Usage
 
 pytestmark = pytest.mark.usefixtures("local_model_cost_map")
@@ -837,3 +847,114 @@ def test_a_schedule_the_customer_registered_changes_the_prices_registered_with_i
         after: Final = _billed()
 
     assert (before, after) == (_PROMO, _REGULAR)
+
+
+def test_clearing_cache_prevents_an_older_lookup_from_serving_later_reads() -> None:
+    captured: Final = Event()
+    release: Final = Event()
+    values: Final = iter((1000, 2000))
+
+    def load() -> int:
+        value: Final = next(values)
+        if not captured.is_set():
+            captured.set()
+            assert release.wait(timeout=30), "Lookup was not released"
+        return value
+
+    cached: Final = VersionCached(load)
+
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        pending: Final = executor.submit(cached)
+        try:
+            assert captured.wait(timeout=30), "Lookup did not start"
+            cached.cache_clear()
+        finally:
+            release.set()
+
+        assert pending.result(timeout=30) == 1000
+
+    assert cached() == 2000
+    assert cached() == 2000
+
+
+def test_a_lookup_answered_after_its_caller_stopped_waiting_replaces_the_failure_kept_for_it() -> None:
+    answered: Final = Event()
+    sent: Final = list[str]()
+
+    def ask(server: str) -> int:
+        sent.append(server)
+        assert answered.wait(timeout=30), "Lookup was not released"
+        return 4096
+
+    with ThreadPoolExecutor(max_workers=1) as slow_lookups:
+        lookups: Final = AnsweredLate[int](0.0, slow_lookups)
+
+        def limit(server: str) -> int | None | FailedLookup[int | None]:
+            try:
+                return lookups.result(server, lambda: ask(server))
+            except LookupUnanswered:
+                return FailedLookup(None)
+
+        cached: Final = VersionCached(limit)
+        try:
+            while_unanswered: Final = (cached("slow"), cached("slow"))
+        finally:
+            answered.set()
+
+    assert (while_unanswered, cached("slow"), cached("slow"), sent) == ((None, None), 4096, 4096, ["slow"])
+
+
+def test_a_lookup_that_fails_after_its_caller_stopped_waiting_is_not_asked_again_inside_the_retry_pause() -> None:
+    answered: Final = Event()
+    sent: Final = list[str]()
+
+    def ask(server: str) -> FailedLookup[None]:
+        sent.append(server)
+        assert answered.wait(timeout=30), "Lookup was not released"
+        return FailedLookup(None)
+
+    with ThreadPoolExecutor(max_workers=1) as slow_lookups:
+        lookups: Final = AnsweredLate[FailedLookup[None]](0.0, slow_lookups)
+
+        def limit(server: str) -> FailedLookup[None]:
+            try:
+                return lookups.result(server, lambda: ask(server))
+            except LookupUnanswered:
+                return FailedLookup(None)
+
+        cached: Final = VersionCached(limit)
+        try:
+            while_unanswered: Final = cached("slow")
+        finally:
+            answered.set()
+
+    assert (while_unanswered, cached("slow"), sent) == (None, None, ["slow"])
+
+
+def test_a_lookup_sent_before_the_cache_was_cleared_does_not_answer_a_call_made_after_it() -> None:
+    answered: Final = Event()
+    limits: Final = iter((4096, 8192))
+    sent: Final = list[int]()
+
+    def ask() -> int:
+        limit: Final = next(limits)
+        sent.append(limit)
+        assert answered.wait(timeout=30), "Lookup was not released"
+        return limit
+
+    with ThreadPoolExecutor(max_workers=1) as slow_lookups:
+        lookups: Final = AnsweredLate[int](0.0, slow_lookups)
+        try:
+            with pytest.raises(LookupUnanswered):
+                lookups.result("slow", ask)
+            VersionCached(ask).cache_clear()
+        finally:
+            answered.set()
+        slow_lookups.submit(lambda: None).result(timeout=30)
+        try:
+            after_the_clear: Final = lookups.result("slow", ask)
+        except LookupUnanswered:
+            after_the_clear = None  # rebind-ok: the second lookup may not have answered yet
+
+    assert after_the_clear in (None, 8192)
+    assert sent == [4096, 8192]

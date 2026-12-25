@@ -92,6 +92,7 @@ from litellm.proxy._types import (
 )
 from litellm.proxy.auth.auth_checks import (
     ExperimentalUIJWTToken,
+    effective_user_role,
     email_belongs_to_another_user,
     find_sso_user_read_only,
     get_team_object,
@@ -169,7 +170,7 @@ from litellm.repositories.prisma_protocols import TableActions
 from litellm.repositories.table_repositories import SSOConfigRepository
 from litellm.repositories.team_repository import TeamRepository
 from litellm.repositories.user_repository import UserRepository, free_sso_user_creation
-from litellm.secret_managers.main import get_secret_bool, get_secret_str
+from litellm.secret_managers.main import async_get_secret_str_with_env_fallback, get_secret_bool, get_secret_str
 from litellm.types.llms.base import LiteLLMBaseModel
 from litellm.types.proxy.management_endpoints.ui_sso import *  # noqa: F403
 from litellm.types.proxy.management_endpoints.ui_sso import (
@@ -642,7 +643,8 @@ def build_cli_sso_attribution_metadata(
         if not _is_safe_cli_sso_scalar_claim_value(raw_value):
             continue
 
-        _set_nested_metadata_value(metadata=metadata, key_path=dest_key, value=raw_value)
+        value = raw_value.replace("\x00", "") if isinstance(raw_value, str) else raw_value
+        _set_nested_metadata_value(metadata=metadata, key_path=dest_key, value=value)
 
     return metadata
 
@@ -693,7 +695,7 @@ async def _persist_cli_sso_user_metadata(
         )
         await _user_meta_db(UserRepository(prisma_client)).update_many(
             where={"user_id": user_id},
-            data={"metadata": merged_metadata},
+            data={"metadata": json.dumps(merged_metadata)},
         )
         verbose_proxy_logger.info(
             "Persisted CLI SSO attribution metadata for user %s: %s",
@@ -1256,7 +1258,7 @@ async def _iap_dashboard_login(request: Request, return_to: str | None) -> Redir
         login_method="iap",
         premium_user=premium_user,
         auth_header_name=auth_header,
-        disabled_non_admin_personal_key_creation=get_disabled_non_admin_personal_key_creation(),
+        disabled_non_admin_personal_key_creation=get_disabled_non_admin_personal_key_creation(role),
         server_root_path=get_server_root_path(),
         password_reset_required=False,
     )
@@ -2152,6 +2154,17 @@ async def add_missing_team_member(
     if not missing_teams:
         return
     existing: Final = await existing_team_ids(missing_teams)
+    skipped_teams: Final = (
+        ()
+        if existing is None
+        else tuple(team_id for team_id in missing_teams if team_id not in existing and team_id != team_id_to_upsert)
+    )
+    if skipped_teams:
+        verbose_proxy_logger.warning(
+            "SSO login for user %s skipped IdP groups with no matching LiteLLM team: %s",
+            user_info.user_id,
+            skipped_teams,
+        )
     teams_to_add: Final = (
         missing_teams
         if existing is None
@@ -2163,13 +2176,22 @@ async def add_missing_team_member(
         await add_team_member(team_id, user_info)
 
 
-def get_disabled_non_admin_personal_key_creation():
+def get_disabled_non_admin_personal_key_creation(user_role: str | None) -> bool:
     key_generation_settings: Final = litellm.key_generation_settings
     if key_generation_settings is None:
         return False
     personal_key_generation: Final = key_generation_settings.get("personal_key_generation") or {}
     allowed_user_roles: Final = personal_key_generation.get("allowed_user_roles") or []
-    return bool("proxy_admin" in allowed_user_roles)
+    if "proxy_admin" not in allowed_user_roles:
+        return False
+    return user_role is None or user_role not in allowed_user_roles
+
+
+async def _role_enforced_on_key_creation(
+    prisma_client: PrismaClient, user_id: str | None, session_user_role: str
+) -> str:
+    stored_user: Final = await UserRepository(prisma_client).find_by_id(user_id) if user_id else None
+    return session_user_role if stored_user is None else effective_user_role(stored_user.user_role).value
 
 
 async def get_existing_user_info_from_db(
@@ -3583,9 +3605,9 @@ async def sso_readiness():
             missing_vars.append("GOOGLE_CLIENT_SECRET")
 
     elif configured_provider == "microsoft":
-        microsoft_client_secret: Final = os.getenv("MICROSOFT_CLIENT_SECRET", None)
+        microsoft_client_secret: Final = await async_get_secret_str_with_env_fallback("MICROSOFT_CLIENT_SECRET")
         microsoft_tenant: Final = os.getenv("MICROSOFT_TENANT", None)
-        if microsoft_client_secret is None:
+        if not microsoft_client_secret:
             missing_vars.append("MICROSOFT_CLIENT_SECRET")
         if microsoft_tenant is None:
             missing_vars.append("MICROSOFT_TENANT")
@@ -3879,11 +3901,11 @@ class SSOAuthenticationHandler:
                 return await google_sso.get_login_redirect(state=state, params=google_params)
         # Microsoft SSO Auth
         elif microsoft_client_id is not None:
-            microsoft_client_secret: Final = os.getenv("MICROSOFT_CLIENT_SECRET", None)
+            microsoft_client_secret: Final = await async_get_secret_str_with_env_fallback("MICROSOFT_CLIENT_SECRET")
             microsoft_tenant: Final = os.getenv("MICROSOFT_TENANT", None)
-            if microsoft_client_secret is None:
+            if not microsoft_client_secret:
                 raise ProxyException(
-                    message="MICROSOFT_CLIENT_SECRET not set. Set it in .env file",
+                    message="MICROSOFT_CLIENT_SECRET not set. Set it in .env file or configured secret manager",
                     type=ProxyErrorTypes.auth_error,
                     param="MICROSOFT_CLIENT_SECRET",
                     code=status.HTTP_500_INTERNAL_SERVER_ERROR,
@@ -4599,7 +4621,12 @@ class SSOAuthenticationHandler:
             await retain_sso_identity_assertion_for_ema(user_id=user_id, assertion=retained_assertion)
             await warn_if_id_jag_assertion_uncaptured(sso_assertion)
 
-        disabled_non_admin_personal_key_creation: Final = get_disabled_non_admin_personal_key_creation()
+        session_user_role: Final = user_role or LitellmUserRoles.INTERNAL_USER_VIEW_ONLY.value
+        disabled_non_admin_personal_key_creation: Final = get_disabled_non_admin_personal_key_creation(
+            await _role_enforced_on_key_creation(
+                prisma_client, user_id if isinstance(user_id, str) else None, session_user_role
+            )
+        )
         litellm_dashboard_ui = get_custom_url(request_base_url=str(request.base_url), route="ui/")
 
         if get_secret_bool("EXPERIMENTAL_UI_LOGIN"):
@@ -4623,7 +4650,7 @@ class SSOAuthenticationHandler:
             user_id=cast(str, user_id),
             key=key,
             user_email=user_email,
-            user_role=user_role or LitellmUserRoles.INTERNAL_USER_VIEW_ONLY.value,
+            user_role=session_user_role,
             login_method="sso",
             premium_user=premium_user,
             auth_header_name=general_settings.get("litellm_key_header_name", "Authorization"),
@@ -5234,11 +5261,11 @@ class MicrosoftSSOHandler:
         Args:
             return_raw_sso_response: If True, return the raw SSO response
         """
-        microsoft_client_secret: Final = os.getenv("MICROSOFT_CLIENT_SECRET", None)
+        microsoft_client_secret: Final = await async_get_secret_str_with_env_fallback("MICROSOFT_CLIENT_SECRET")
         microsoft_tenant: Final = os.getenv("MICROSOFT_TENANT", None)
-        if microsoft_client_secret is None:
+        if not microsoft_client_secret:
             raise ProxyException(
-                message="MICROSOFT_CLIENT_SECRET not set. Set it in .env file",
+                message="MICROSOFT_CLIENT_SECRET not set. Set it in .env file or configured secret manager",
                 type=ProxyErrorTypes.auth_error,
                 param="MICROSOFT_CLIENT_SECRET",
                 code=status.HTTP_500_INTERNAL_SERVER_ERROR,
